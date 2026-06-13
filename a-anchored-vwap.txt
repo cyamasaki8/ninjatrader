@@ -1,0 +1,254 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+// TLADe Session AVWAP v2.0 — Pure ET, Futures Day Boundary
+// ═══════════════════════════════════════════════════════════════════════════════
+// All resets anchored to 18:00 ET (futures day open).
+// No UTC midnight dependency. DST-safe via Pine timezone functions.
+//
+// Sessions (ET):
+//   ASIA      18:00 ET  — Globex open / futures day start
+//   EUROPE    03:00 ET  — London open
+//   USA       09:30 ET  — US cash open
+//   USA PREV  promoted at 18:00 ET — persists until next futures day
+//
+// v2.0: Rewritten from scratch. Fixes UTC midnight reset bug that caused
+//       Asia to start at 20:00 ET and PD to misalign after DST changes.
+//
+// ═══════════════════════════════════════════════════════════════════════════════
+
+//@version=6
+indicator("TLADe Session AVWAP v2", overlay=true, max_labels_count=20, max_lines_count=20)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+grpTime = "⏰ Session Start Times (ET)"
+asiaH = input.int(18, "Asia Hour (ET)",    minval=0, maxval=23, group=grpTime, inline="asia")
+asiaM = input.int(0,  "Min",              minval=0, maxval=59, group=grpTime, inline="asia")
+euH   = input.int(3,  "Europe Hour (ET)", minval=0, maxval=23, group=grpTime, inline="eu")
+euM   = input.int(0,  "Min",              minval=0, maxval=59, group=grpTime, inline="eu")
+usaH  = input.int(9,  "USA Hour (ET)",    minval=0, maxval=23, group=grpTime, inline="usa")
+usaM  = input.int(30, "Min",              minval=0, maxval=59, group=grpTime, inline="usa")
+
+grpStyle = "🎨 Style"
+asiaCol   = input.color(#FF9800,              "Asia",          group=grpStyle, inline="c1")
+euCol     = input.color(#26A69A,              "Europe",        group=grpStyle, inline="c1")
+usaCol    = input.color(#2962FF,              "USA",           group=grpStyle, inline="c2")
+prevCol   = input.color(color.new(#2962FF,50),"USA Prev Day",  group=grpStyle, inline="c2")
+lineW     = input.int(2, "Line Width",  minval=1, maxval=4, group=grpStyle)
+
+grpShow = "👁 Visibility"
+showAsia = input.bool(true,  "Asia",             group=grpShow, inline="v1")
+showEU   = input.bool(true,  "Europe",           group=grpShow, inline="v1")
+showUSA  = input.bool(true,  "USA",              group=grpShow, inline="v2")
+showPrev = input.bool(true,  "USA Previous Day", group=grpShow, inline="v2")
+showLbl  = input.bool(true,  "Labels",           group=grpShow)
+showExt  = input.bool(true,  "Extend Lines Right", group=grpShow)
+
+grpCalc = "⚙️ Calculation"
+srcInput = input.string("HLC3", "Price Source", options=["HLC3", "OHLC4", "CLOSE", "HL2"], group=grpCalc)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PRICE SOURCE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+float src = switch srcInput
+    "HLC3"  => hlc3
+    "OHLC4" => ohlc4
+    "CLOSE" => close
+    "HL2"   => hl2
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SESSION DETECTION — All in ET (America/New_York)
+// DST-safe: Pine's hour(time, tz) handles EDT/EST automatically
+// ═══════════════════════════════════════════════════════════════════════════════
+
+string TZ = "America/New_York"
+
+etH    = hour(time, TZ)
+etM    = minute(time, TZ)
+etMins = etH * 60 + etM
+
+etHPrev    = hour(nz(time[1], time), TZ)
+etMPrev    = minute(nz(time[1], time), TZ)
+etMinsPrev = etHPrev * 60 + etMPrev
+
+asiaTgt = asiaH * 60 + asiaM  // 1080 = 18:00 ET
+euTgt   = euH   * 60 + euM    // 180  = 03:00 ET
+usaTgt  = usaH  * 60 + usaM   // 570  = 09:30 ET
+
+// Crossing detection: current bar >= target AND previous bar < target
+// Gap detection: if bars are >6h apart (weekend/holiday), treat as crossing
+barGapHours = (time - nz(time[1], time)) / (1000 * 60 * 60)
+isGap = barGapHours > 6
+
+// Futures day reset = crossing 18:00 ET (or first bar after gap while >= 18:00)
+isFuturesDayReset = (etMins >= asiaTgt and etMinsPrev < asiaTgt) or (isGap and etMins >= asiaTgt)
+
+// EU reset = crossing 03:00 ET
+isEuReset = (etMins >= euTgt and etMinsPrev < euTgt) or (isGap and etMins >= euTgt and etMins < usaTgt)
+
+// USA reset = crossing 09:30 ET
+isUsaReset = (etMins >= usaTgt and etMinsPrev < usaTgt) or (isGap and etMins >= usaTgt and etMins < asiaTgt)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// AVWAP ACCUMULATORS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+var float asiaPV  = 0.0
+var float asiaVol = 0.0
+
+var float euPV  = 0.0
+var float euVol = 0.0
+
+var float usaPV  = 0.0
+var float usaVol = 0.0
+
+var float prevPV  = 0.0
+var float prevVol = 0.0
+
+// ─── FUTURES DAY RESET (18:00 ET) ───
+// Single reset point for the entire day. Promotes USA→PD, resets all sessions.
+if isFuturesDayReset
+    // Promote USA → Previous Day BEFORE resetting
+    if usaVol > 0
+        prevPV  := usaPV
+        prevVol := usaVol
+
+    // Reset all current sessions
+    asiaPV  := 0.0
+    asiaVol := 0.0
+    euPV    := 0.0
+    euVol   := 0.0
+    usaPV   := 0.0
+    usaVol  := 0.0
+
+// ─── EU RESET (03:00 ET) ───
+if isEuReset
+    euPV  := 0.0
+    euVol := 0.0
+
+// ─── USA RESET (09:30 ET) ───
+if isUsaReset
+    usaPV  := 0.0
+    usaVol := 0.0
+
+// ─── ACCUMULATE based on ET time ───
+// Asia: 18:00 - 03:00 ET
+if etMins >= asiaTgt or etMins < euTgt
+    asiaPV  += src * volume
+    asiaVol += volume
+
+// EU: 03:00 - 09:30 ET
+if etMins >= euTgt and etMins < usaTgt
+    euPV  += src * volume
+    euVol += volume
+
+// USA: 09:30 - 18:00 ET
+if etMins >= usaTgt and etMins < asiaTgt
+    usaPV  += src * volume
+    usaVol += volume
+
+// PD: accumulates on ALL bars after promotion
+if prevVol > 0
+    prevPV  += src * volume
+    prevVol += volume
+
+// ─── VALUES ───
+float asiaVal = asiaVol > 0 ? asiaPV / asiaVol : na
+float euVal   = euVol   > 0 ? euPV   / euVol   : na
+float usaVal  = usaVol  > 0 ? usaPV  / usaVol  : na
+float prevVal = prevVol > 0 ? prevPV / prevVol : na
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PLOTS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+plot(showAsia ? asiaVal : na, "AVWAP Asia",     asiaCol, lineW)
+plot(showEU   ? euVal   : na, "AVWAP Europe",   euCol,   lineW)
+plot(showUSA  ? usaVal  : na, "AVWAP USA",      usaCol,  lineW)
+plot(showPrev ? prevVal : na, "AVWAP USA Prev", prevCol, lineW, style=plot.style_line)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// EXTENSION LINES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+var line asiaLine = na
+var line euLine   = na
+var line usaLine  = na
+var line prevLine = na
+
+if showExt
+    if showAsia and not na(asiaVal)
+        if na(asiaLine)
+            asiaLine := line.new(bar_index, asiaVal, bar_index + 1, asiaVal, color=asiaCol, width=lineW, style=line.style_dotted, extend=extend.right)
+        else
+            line.set_xy1(asiaLine, bar_index, asiaVal)
+            line.set_xy2(asiaLine, bar_index + 1, asiaVal)
+
+    if showEU and not na(euVal)
+        if na(euLine)
+            euLine := line.new(bar_index, euVal, bar_index + 1, euVal, color=euCol, width=lineW, style=line.style_dotted, extend=extend.right)
+        else
+            line.set_xy1(euLine, bar_index, euVal)
+            line.set_xy2(euLine, bar_index + 1, euVal)
+
+    if showUSA and not na(usaVal)
+        if na(usaLine)
+            usaLine := line.new(bar_index, usaVal, bar_index + 1, usaVal, color=usaCol, width=lineW, style=line.style_dotted, extend=extend.right)
+        else
+            line.set_xy1(usaLine, bar_index, usaVal)
+            line.set_xy2(usaLine, bar_index + 1, usaVal)
+
+    if showPrev and not na(prevVal)
+        if na(prevLine)
+            prevLine := line.new(bar_index, prevVal, bar_index + 1, prevVal, color=prevCol, width=lineW, style=line.style_dashed, extend=extend.right)
+        else
+            line.set_xy1(prevLine, bar_index, prevVal)
+            line.set_xy2(prevLine, bar_index + 1, prevVal)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// LABELS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+var label asiaLbl = na
+var label euLbl   = na
+var label usaLbl  = na
+var label prevLbl = na
+
+if showLbl and barstate.islast
+    if showAsia and not na(asiaVal)
+        if na(asiaLbl)
+            asiaLbl := label.new(bar_index + 3, asiaVal, "ASIA " + str.tostring(asiaVal, format.mintick), style=label.style_label_left, size=size.small, textcolor=color.white, color=asiaCol)
+        else
+            label.set_xy(asiaLbl, bar_index + 3, asiaVal)
+            label.set_text(asiaLbl, "ASIA " + str.tostring(asiaVal, format.mintick))
+
+    if showEU and not na(euVal)
+        if na(euLbl)
+            euLbl := label.new(bar_index + 3, euVal, "EU " + str.tostring(euVal, format.mintick), style=label.style_label_left, size=size.small, textcolor=color.white, color=euCol)
+        else
+            label.set_xy(euLbl, bar_index + 3, euVal)
+            label.set_text(euLbl, "EU " + str.tostring(euVal, format.mintick))
+
+    if showUSA and not na(usaVal)
+        if na(usaLbl)
+            usaLbl := label.new(bar_index + 3, usaVal, "USA " + str.tostring(usaVal, format.mintick), style=label.style_label_left, size=size.small, textcolor=color.white, color=usaCol)
+        else
+            label.set_xy(usaLbl, bar_index + 3, usaVal)
+            label.set_text(usaLbl, "USA " + str.tostring(usaVal, format.mintick))
+
+    if showPrev and not na(prevVal)
+        if na(prevLbl)
+            prevLbl := label.new(bar_index + 3, prevVal, "USA PD " + str.tostring(prevVal, format.mintick), style=label.style_label_left, size=size.small, textcolor=color.white, color=prevCol)
+        else
+            label.set_xy(prevLbl, bar_index + 3, prevVal)
+            label.set_text(prevLbl, "USA PD " + str.tostring(prevVal, format.mintick))
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ALERTS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+alertcondition(ta.cross(close, usaVal),  "Price × USA AVWAP",      "Price crossed USA Session AVWAP")
+alertcondition(ta.cross(close, prevVal), "Price × USA Prev AVWAP", "Price crossed USA Previous Day AVWAP")
+alertcondition(ta.cross(usaVal, prevVal), "USA × USA Prev (Regime)", "Current USA AVWAP crossed Previous Day — regime change signal")
